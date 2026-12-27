@@ -1,0 +1,51 @@
+name: Naver Mail Sync
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-connection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Test mail connection
+        env:
+          NAVER_EMAIL: ${{ secrets.NAVER_EMAIL }}
+          NAVER_PASSWORD: ${{ secrets.NAVER_PASSWORD }}
+          GMAIL_EMAIL: ${{ secrets.GMAIL_EMAIL }}
+          GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import imaplib
+          import ssl
+
+          accounts = [
+              ("Naver", "imap.naver.com",
+               "NAVER_EMAIL", "NAVER_PASSWORD"),
+              ("Gmail", "imap.gmail.com",
+               "GMAIL_EMAIL", "GMAIL_PASSWORD")
+          ]
+
+          for name, host, user, password in accounts:
+              if not os.getenv(user) or not os.getenv(password):
+                  raise SystemExit(f"{name}: Credentials missing")
+
+              try:
+                  with imaplib.IMAP4_SSL(
+                      host, 993,
+                      ssl_context=ssl.create_default_context(),
+                      timeout=30
+                  ) as mail:
+                      mail.login(
+                          os.environ[user],
+                          os.environ[password]
+                      )
+                      print(f"{name}: Connection successful")
+              except Exception:
+                  raise SystemExit(f"{name}: Connection failed")
+
+          print("All connections successful")
+          PY
