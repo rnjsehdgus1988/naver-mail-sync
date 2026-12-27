@@ -2,50 +2,198 @@ name: Naver Mail Sync
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Sync mode"
+        type: choice
+        options:
+          - test
+          - sync
+        default: test
+
+  schedule:
+    - cron: '17 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: naver-mail-sync
+  cancel-in-progress: false
 
 jobs:
-  test-connection:
+  sync-mail:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.SYNC_ENABLED == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 2
 
     steps:
-      - name: Test mail connection
+      - name: Copy Naver mail to Gmail
         env:
           NAVER_EMAIL: ${{ secrets.NAVER_EMAIL }}
           NAVER_PASSWORD: ${{ secrets.NAVER_PASSWORD }}
           GMAIL_EMAIL: ${{ secrets.GMAIL_EMAIL }}
           GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
+          SYNC_MODE: ${{ github.event_name == 'schedule' && 'sync' || inputs.mode }}
 
         run: |
           python3 - <<'PY'
           import os
-          import imaplib
           import ssl
+          import imaplib
+          import re
+          import time
 
-          accounts = [
-              ("Naver", "imap.naver.com",
-               "NAVER_EMAIL", "NAVER_PASSWORD"),
-              ("Gmail", "imap.gmail.com",
-               "GMAIL_EMAIL", "GMAIL_PASSWORD")
-          ]
+          LABEL = "NAVER-SYNC"
+          MODE = os.getenv("SYNC_MODE", "test")
+          LIMIT = 1 if MODE == "test" else 60
+          DEADLINE = time.monotonic() + 70
 
-          for name, host, user, password in accounts:
-              if not os.getenv(user) or not os.getenv(password):
-                  raise SystemExit(f"{name}: Credentials missing")
+          def check(result):
+              status, data = result
+              if status != "OK":
+                  raise RuntimeError("IMAP operation failed")
+              return data
 
-              try:
-                  with imaplib.IMAP4_SSL(
-                      host, 993,
-                      ssl_context=ssl.create_default_context(),
-                      timeout=30
-                  ) as mail:
-                      mail.login(
-                          os.environ[user],
-                          os.environ[password]
-                      )
-                      print(f"{name}: Connection successful")
-              except Exception:
-                  raise SystemExit(f"{name}: Connection failed")
+          def connect(host, user, password):
+              mail = imaplib.IMAP4_SSL(
+                  host, 993,
+                  ssl_context=ssl.create_default_context(),
+                  timeout=20
+              )
+              check(mail.login(
+                  os.environ[user],
+                  os.environ[password]
+              ))
+              return mail
 
-          print("All connections successful")
+          stage = "Account connection"
+
+          try:
+              with connect(
+                  "imap.naver.com",
+                  "NAVER_EMAIL",
+                  "NAVER_PASSWORD"
+              ) as naver, connect(
+                  "imap.gmail.com",
+                  "GMAIL_EMAIL",
+                  "GMAIL_PASSWORD"
+              ) as gmail:
+
+                  stage = "Open Naver inbox"
+                  check(naver.select("INBOX", readonly=True))
+                  validity = naver.response(
+                      "UIDVALIDITY"
+                  )[1][0].decode()
+
+                  source = check(
+                      naver.uid("SEARCH", None, "ALL")
+                  )[0].split()
+
+                  source.sort(key=int, reverse=True)
+
+                  stage = "Create Gmail label"
+
+                  status, _ = gmail.select(
+                      LABEL, readonly=True
+                  )
+
+                  if status != "OK":
+                      check(gmail.create(LABEL))
+                      check(gmail.select(
+                          LABEL, readonly=True
+                      ))
+
+                  stage = "Check duplicate messages"
+
+                  existing = set()
+
+                  dest = check(
+                      gmail.uid("SEARCH", None, "ALL")
+                  )[0].split()
+
+                  for i in range(0, len(dest), 200):
+                      batch = b",".join(dest[i:i+200])
+
+                      rows = check(gmail.uid(
+                          "FETCH", batch,
+                          "(BODY.PEEK[HEADER.FIELDS (X-Naver-Sync-Key)])"
+                      ))
+
+                      for row in rows:
+                          if isinstance(row, tuple):
+                              match = re.search(
+                                  rb"(?im)^X-Naver-Sync-Key:\s*([0-9]+-[0-9]+)",
+                                  row[1]
+                              )
+                              if match:
+                                  existing.add(match.group(1))
+
+                  copied = 0
+                  failed = 0
+
+                  targets = source[:1] if MODE == "test" else source
+
+                  stage = "Copy messages"
+
+                  for uid in targets:
+                      if copied >= LIMIT:
+                          break
+
+                      if time.monotonic() >= DEADLINE:
+                          break
+
+                      key = (
+                          validity + "-" + uid.decode()
+                      ).encode()
+
+                      if key in existing:
+                          continue
+
+                      try:
+                          rows = check(naver.uid(
+                              "FETCH", uid,
+                              "(FLAGS INTERNALDATE BODY.PEEK[])"
+                          ))
+
+                          meta, raw = next(
+                              row for row in rows
+                              if isinstance(row, tuple)
+                          )
+
+                          date = imaplib.Internaldate2tuple(meta)
+
+                          flags = imaplib.ParseFlags(meta)
+                          preserved = [
+                              flag.decode()
+                              for flag in flags
+                              if flag in (b"\\Seen", b"\\Flagged")
+                          ]
+
+                          message = (
+                              b"X-Naver-Sync-Key: "
+                              + key + b"\r\n" + raw
+                          )
+
+                          check(gmail.append(
+                              LABEL,
+                              " ".join(preserved) or None,
+                              date,
+                              message
+                          ))
+
+                          existing.add(key)
+                          copied += 1
+
+                      except Exception:
+                          failed += 1
+
+                  print("Naver inbox messages:", len(source))
+                  print("Copied:", copied)
+                  print("Failed:", failed)
+
+                  if failed:
+                      raise SystemExit(1)
+
+          except Exception:
+              raise SystemExit("Failed at: " + stage)
           PY
