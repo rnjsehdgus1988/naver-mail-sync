@@ -48,11 +48,50 @@ jobs:
           LIMIT = 1 if MODE == "test" else 60
           DEADLINE = time.monotonic() + 70
 
+          def reason(value):
+              # Only fixed categories are logged, never raw server replies or mail data.
+              text = str(value).lower()
+              for label, patterns in (
+                  ("STORAGE_QUOTA", ("overquota", "storage quota", "mailbox is full", "insufficient storage")),
+                  ("RATE_OR_BANDWIDTH_LIMIT", ("rate limit", "bandwidth", "too many", "throttl", "limit exceeded", "ratelimit", "quota exceeded")),
+                  ("AUTHENTICATION", ("authenticationfailed", "authentication failed", "invalid credentials", "invalid login")),
+                  ("MESSAGE_TOO_LARGE", ("too large", "maximum message size", "size limit", "toobig")),
+                  ("TEMPORARY_SERVER_ERROR", ("try again", "temporarily", "unavailable", "server error")),
+                  ("CONNECTION_LOST", ("socket error", "connection reset", "eof", "broken pipe", "timed out", "timeout", "abort", "bye")),
+                  ("INVALID_MESSAGE_OR_ARGUMENT", ("invalid argument", "invalid message", "parse error", "bad command")),
+              ):
+                  if any(pattern in text for pattern in patterns):
+                      return label
+              return "UNCLASSIFIED"
+
+          class ImapFailure(Exception):
+              def __init__(self, status, data):
+                  self.status = status if status in ("NO", "BAD", "BYE") else "OTHER"
+                  self.category = reason(data)
+                  super().__init__(self.status, self.category)
+
           def check(result):
               status, data = result
               if status != "OK":
-                  raise RuntimeError("IMAP operation failed")
+                  raise ImapFailure(status, data)
               return data
+
+          def report(stage, exc):
+              category = exc.category if isinstance(exc, ImapFailure) else reason(exc)
+              if isinstance(exc, (imaplib.IMAP4.abort, OSError, TimeoutError)) and category == "UNCLASSIFIED":
+                  category = "CONNECTION_LOST"
+              status = exc.status if isinstance(exc, ImapFailure) else "N/A"
+              print(f"Error stage={stage}; type={type(exc).__name__}; status={status}; category={category}", flush=True)
+              return category
+
+          def fetch_message(mail, uid):
+              for attempt in range(2):
+                  try:
+                      return check(mail.uid("FETCH", uid, "(FLAGS INTERNALDATE BODY.PEEK[])"))
+                  except ImapFailure as exc:
+                      if attempt or exc.category != "TEMPORARY_SERVER_ERROR" or time.monotonic() + 5 >= DEADLINE:
+                          raise
+                      time.sleep(3)
 
           def connect(host, user, password):
               mail = imaplib.IMAP4_SSL(
@@ -131,12 +170,16 @@ jobs:
                   copied = 0
                   failed = 0
 
-                  targets = source[:1] if MODE == "test" else source
-
+                  targets = [uid for uid in source if (validity + "-" + uid.decode()).encode() not in existing]
+                  remaining = len(targets)
+                  consecutive_failures = 0
+                  attempted = 0
+                  print("Already synced in Naver window:", len(source) - remaining, flush=True)
+                  print("Pending at start:", remaining, flush=True)
                   stage = "Copy messages"
 
                   for uid in targets:
-                      if copied >= LIMIT:
+                      if attempted >= LIMIT:
                           break
 
                       if time.monotonic() >= DEADLINE:
@@ -149,17 +192,17 @@ jobs:
                       if key in existing:
                           continue
 
+                      attempted += 1
                       try:
-                          rows = check(naver.uid(
-                              "FETCH", uid,
-                              "(FLAGS INTERNALDATE BODY.PEEK[])"
-                          ))
+                          stage = "Naver FETCH"
+                          rows = fetch_message(naver, uid)
 
                           meta, raw = next(
                               row for row in rows
                               if isinstance(row, tuple)
                           )
 
+                          stage = "Prepare message"
                           date = imaplib.Internaldate2tuple(meta)
 
                           flags = imaplib.ParseFlags(meta)
@@ -174,6 +217,7 @@ jobs:
                               + key + b"\r\n" + raw
                           )
 
+                          stage = "Gmail APPEND"
                           check(gmail.append(
                               LABEL,
                               " ".join(preserved) or None,
@@ -183,17 +227,27 @@ jobs:
 
                           existing.add(key)
                           copied += 1
+                          consecutive_failures = 0
 
-                      except Exception:
+                      except Exception as exc:
                           failed += 1
+                          consecutive_failures += 1
+                          category = report(stage, exc)
+                          # APPEND may have succeeded before a disconnect; never blindly retry it.
+                          # Next run checks the preserved sync key again before copying.
+                          if category in ("STORAGE_QUOTA", "RATE_OR_BANDWIDTH_LIMIT", "AUTHENTICATION", "CONNECTION_LOST", "TEMPORARY_SERVER_ERROR") or consecutive_failures >= 3:
+                              print("Stopping batch; pending messages will be checked on the next run.", flush=True)
+                              break
 
                   print("Naver inbox messages:", len(source))
                   print("Copied:", copied)
                   print("Failed:", failed)
+                  print("Pending after this run (estimated):", remaining - copied)
 
                   if failed:
                       raise SystemExit(1)
 
-          except Exception:
-              raise SystemExit("Failed at: " + stage)
+          except Exception as exc:
+              report(stage, exc)
+              raise SystemExit("Failed at: " + stage) from None
           PY
