@@ -42,6 +42,7 @@ jobs:
           import imaplib
           import re
           import time
+          from contextlib import ExitStack
 
           LABEL = "NAVER-SYNC"
           MODE = os.getenv("SYNC_MODE", "test")
@@ -53,7 +54,7 @@ jobs:
               text = str(value).lower()
               for label, patterns in (
                   ("STORAGE_QUOTA", ("overquota", "storage quota", "mailbox is full", "insufficient storage")),
-                  ("RATE_OR_BANDWIDTH_LIMIT", ("rate limit", "bandwidth", "too many", "throttl", "limit exceeded", "ratelimit", "quota exceeded")),
+                  ("RATE_OR_BANDWIDTH_LIMIT", ("rate limit", "bandwidth", "too many", "throttl", "limit exceeded", "ratelimit", "quota exceeded", "temporarily suspended", "account suspended")),
                   ("AUTHENTICATION", ("authenticationfailed", "authentication failed", "invalid credentials", "invalid login")),
                   ("MESSAGE_TOO_LARGE", ("too large", "maximum message size", "size limit", "toobig")),
                   ("TEMPORARY_SERVER_ERROR", ("try again", "temporarily", "unavailable", "server error")),
@@ -108,15 +109,9 @@ jobs:
           stage = "Account connection"
 
           try:
-              with connect(
-                  "imap.naver.com",
-                  "NAVER_EMAIL",
-                  "NAVER_PASSWORD"
-              ) as naver, connect(
-                  "imap.gmail.com",
-                  "GMAIL_EMAIL",
-                  "GMAIL_PASSWORD"
-              ) as gmail:
+              with ExitStack() as stack:
+                  naver = stack.enter_context(connect("imap.naver.com", "NAVER_EMAIL", "NAVER_PASSWORD"))
+                  gmail = stack.enter_context(connect("imap.gmail.com", "GMAIL_EMAIL", "GMAIL_PASSWORD"))
 
                   stage = "Open Naver inbox"
                   check(naver.select("INBOX", readonly=True))
@@ -174,12 +169,13 @@ jobs:
                   remaining = len(targets)
                   consecutive_failures = 0
                   attempted = 0
+                  reconnected = False
                   print("Already synced in Naver window:", len(source) - remaining, flush=True)
                   print("Pending at start:", remaining, flush=True)
                   stage = "Copy messages"
 
                   for uid in targets:
-                      if attempted >= LIMIT:
+                      if copied >= LIMIT or attempted >= (2 if MODE == "test" else LIMIT):
                           break
 
                       if time.monotonic() >= DEADLINE:
@@ -233,7 +229,21 @@ jobs:
                           failed += 1
                           consecutive_failures += 1
                           category = report(stage, exc)
-                          # APPEND may have succeeded before a disconnect; never blindly retry it.
+                          # One recovery for an unexpected dropped connection, not for explicit server limits.
+                          # Do not retry the same APPEND: its result may be uncertain.
+                          if stage == "Gmail APPEND" and category == "CONNECTION_LOST" and not reconnected and time.monotonic() + 25 < DEADLINE:
+                              reconnected = True
+                              print("Unexpected Gmail disconnect: one reconnect after backoff.", flush=True)
+                              try:
+                                  gmail.logout()
+                              except Exception:
+                                  pass
+                              time.sleep(5)
+                              stage = "Reconnect Gmail"
+                              gmail = stack.enter_context(connect("imap.gmail.com", "GMAIL_EMAIL", "GMAIL_PASSWORD"))
+                              check(gmail.select(LABEL, readonly=True))
+                              print("Gmail reconnected; deferring uncertain message until next deduplicated run.", flush=True)
+                              continue
                           # Next run checks the preserved sync key again before copying.
                           if category in ("STORAGE_QUOTA", "RATE_OR_BANDWIDTH_LIMIT", "AUTHENTICATION", "CONNECTION_LOST", "TEMPORARY_SERVER_ERROR") or consecutive_failures >= 3:
                               print("Stopping batch; pending messages will be checked on the next run.", flush=True)
