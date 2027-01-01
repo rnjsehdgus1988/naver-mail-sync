@@ -213,6 +213,8 @@ jobs:
                               + key + b"\r\n" + raw
                           )
 
+                          print("APPEND diagnostics: bytes=%d; nul=%s; max_line_bytes=%d; header_separator=%s" % (len(message), b"\x00" in message, max(map(len, message.splitlines()), default=0), b"\r\n\r\n" in message), flush=True)
+                          print("Gmail APPENDLIMIT:", next((c for c in gmail.capabilities if c.startswith("APPENDLIMIT")), "not advertised"), flush=True)
                           stage = "Gmail APPEND"
                           check(gmail.append(
                               LABEL,
