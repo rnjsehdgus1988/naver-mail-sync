@@ -1,41 +1,68 @@
+# [전체 흐름] 최근 동기화 실행 조회 → 점검 기록(JSON) 생성 → GitHub 커밋
 name: Naver Mail Sync Maintenance
 
+# 워크플로우를 시작하는 조건.
 on:
+  # 필요할 때 Actions 화면에서 수동으로도 실행할 수 있다.
   workflow_dispatch:
+  # 매월 1일과 15일 UTC 00:43(한국시간 09:43)에 예약 실행한다.
   schedule:
     - cron: '43 0 1,15 * *'
 
+# 기본 권한은 모두 끄고 필요한 작업에만 최소 권한을 부여한다.
 permissions: {}
 
+# 유지보수 작업이 중복으로 동시에 실행되는 것을 방지한다.
 concurrency:
   group: naver-mail-maintenance
   cancel-in-progress: false
 
 jobs:
   record-health:
+    # 자동 동기화 스위치가 true인 경우에만 점검 및 기록을 수행한다.
     if: vars.SYNC_ENABLED == 'true'
+    # 작업은 GitHub의 클라우드 Ubuntu 서버에서 실행된다. 개인 PC는 필요 없다.
     runs-on: ubuntu-latest
+    # 작업 시간 상한. 네트워크 장애 등으로 무한 실행되는 것을 방지한다.
     timeout-minutes: 2
+    # 이 작업에만 동기화 기록 읽기 및 저장소 콘텐츠 쓰기 권한을 준다.
     permissions:
+      # Actions 워크플로우 실행 상태를 조회한다.
       actions: read
+      # 점검 기록 JSON 파일을 커밋하기 위해 필요한 권한이다.
       contents: write
     steps:
       - name: Record actual sync workflow health
+        # GitHub가 실행마다 발급하는 임시 토큰을 환경변수로 넘긴다.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 명령 실패·정의되지 않은 변수·파이프라인 오류를 숨기지 않고 종료한다.
           set -euo pipefail
+          # 현재 저장소 이름은 GitHub 제공 환경변수에서 자동으로 가져온다.
           repo="$GITHUB_REPOSITORY"
+          # 점검 대상은 기존 네이버 메일 동기화 워크플로우다.
           workflow="repos/$repo/actions/workflows/naver-sync.yml"
+          # 워크플로우가 활성화(active)되어 있는지 GitHub API로 조회한다.
           state="$(gh api "$workflow" --jq '.state')"
+          # 가장 최근 완료된 동기화 실행의 번호·결과·시각만 조회한다. 메일 본문은 읽지 않는다.
           last="$(gh api "$workflow/runs?status=completed&per_page=1" --jq '.workflow_runs[0] | {id, conclusion, updated_at}')"
+          # 현재 점검 시간을 UTC ISO 8601 형식으로 기록한다.
           checked="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          # jq로 실행 상태와 점검 시각을 JSON 형식으로 만든다.
           report="$(jq -n --arg checked "$checked" --arg state "$state" --argjson last "$last" '{checked_at: $checked, workflow_state: $state, last_completed_run: $last}')"
+          # 점검 기록을 저장할 고정 파일 경로.
           path="repos/$repo/contents/maintenance-status.json"
+          # GitHub 콘텐츠 API는 파일 내용을 Base64로 요구한다. 암호화 방식은 아니다.
           encoded="$(printf '%s\n' "$report" | base64 -w0)"
+          # 파일 생성 또는 갱신에 사용될 API 요청 인자들을 배열로 모은다.
           args=(-X PUT "$path" -f 'message=Record mail sync maintenance health' -f "content=$encoded" -f branch=main)
+          # 파일이 이미 존재하면 기존 버전 식별자(SHA)를 가져와 안전하게 갱신한다.
           if old_sha="$(gh api "$path?ref=main" --jq '.sha' 2>/dev/null)"; then
+            # 기존 파일 갱신 시 SHA를 추가해 다른 변경을 실수로 덮어쓰는 위험을 줄인다.
             args+=(-f "sha=$old_sha")
           fi
+          # 공식 GitHub API를 통해 점검 기록을 실제 커밋하고 커밋 ID를 출력한다.
           gh api "${args[@]}" --jq '.commit.sha'
+          # 정상적으로 커밋이 완료된 경우에만 성공 메시지를 출력한다.
           echo 'Maintenance health record committed.'
