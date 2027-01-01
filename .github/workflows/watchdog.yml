@@ -1,0 +1,56 @@
+# 네이버 메일 동기화 감시: 별도 작업에서 마지막 실행이 오래됐는지 확인한다.
+name: Naver Mail Sync Watchdog
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 2시간마다 47분에 확인. 시간당 동기화와 겹치지 않게 한다(UTC).
+    - cron: '47 */2 * * *'
+
+# 실행 이력 조회 권한만 필요하며 메일 계정 비밀번호는 사용하지 않는다.
+permissions:
+  actions: read
+
+jobs:
+  health-check:
+    # 자동 동기화가 의도적으로 중지됐을 때는 감시도 중지한다.
+    if: ${{ vars.SYNC_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check scheduled sync health
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # GitHub API를 통해 작업 상태와 최근 예약 실행/성공 시간을 확인한다.
+          base="repos/$REPO/actions/workflows/naver-sync.yml"
+          state=$(gh api "$base" --jq '.state')
+          scheduled=$(gh api "$base/runs?event=schedule&per_page=1" --jq '.workflow_runs[0].created_at // empty')
+          success=$(gh api "$base/runs?status=success&per_page=1" --jq '.workflow_runs[0].updated_at // empty')
+          # 예약 실행과 성공 실행 각각 3시간을 허용한다. 자동 실행 지연도 고려한다.
+          now=$(date -u +%s)
+          age_minutes() {
+            if [ -z "$1" ]; then echo 999999; else echo $(( (now - $(date -u -d "$1" +%s)) / 60 )); fi
+          }
+          scheduled_age=$(age_minutes "$scheduled")
+          success_age=$(age_minutes "$success")
+          # 결과는 GitHub 실행 요약에서만 확인 가능하며 메일 내용은 저장하지 않는다.
+          {
+            echo '## 네이버 메일 자동 동기화 건강 점검'
+            echo '| 항목 | 결과 |'
+            echo '| --- | --- |'
+            echo "| 워크플로우 상태 | $state |"
+            echo "| 마지막 예약 실행(UTC) | ${scheduled:-없음} |"
+            echo "| 마지막 성공(UTC) | ${success:-없음} |"
+            echo "| 예약 실행 경과(분) | $scheduled_age |"
+            echo "| 성공 실행 경과(분) | $success_age |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 조건이 하나라도 맞으면 작업 실패 처리하여 GitHub 기본 실패 알림을 유도한다.
+          if [ "$state" != active ] || [ "$scheduled_age" -gt 180 ] || [ "$success_age" -gt 180 ]; then
+            echo '::error::Sync health check failed: workflow inactive or no recent scheduled/successful run.'
+            echo '**상태: 점검 필요**' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo '**상태: 정상**' >> "$GITHUB_STEP_SUMMARY"
