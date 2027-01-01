@@ -43,6 +43,9 @@ jobs:
           import re
           import time
           from contextlib import ExitStack
+          from email import policy, encoders
+          from email.parser import BytesParser
+          from email.message import EmailMessage
 
           LABEL = "NAVER-SYNC"
           MODE = os.getenv("SYNC_MODE", "test")
@@ -105,6 +108,58 @@ jobs:
                   os.environ[password]
               ))
               return mail
+
+          def prepare_for_imap(raw):
+              # Ordinary IMAP literals cannot carry NUL octets. Preserve the exact source
+              # as a base64 attachment when a malformed message needs transport encoding.
+              if b"\x00" not in raw:
+                  return raw
+              try:
+                  parsed = BytesParser(policy=policy.SMTP).parsebytes(raw)
+                  for part in parsed.walk():
+                      if part.is_multipart():
+                          continue
+                      payload = part.get_payload(decode=True)
+                      if payload is not None and b"\x00" in payload:
+                          if part.get("Content-Transfer-Encoding") is not None:
+                              del part["Content-Transfer-Encoding"]
+                          part.set_payload(payload)
+                          encoders.encode_base64(part)
+                  parsed.add_attachment(raw, maintype="application", subtype="octet-stream",
+                                        filename="naver-original.eml")
+                  safe = parsed.as_bytes(policy=policy.SMTP)
+                  if b"\x00" not in safe:
+                      print("Malformed source repaired with MIME encoding; original attached.", flush=True)
+                      return safe
+              except Exception:
+                  pass
+              # If malformed headers or MIME structure prevent safe serialization,
+              # use a readable envelope and keep every original byte in an attachment.
+              wrapper = EmailMessage(policy=policy.SMTP)
+              try:
+                  parsed = BytesParser(policy=policy.default).parsebytes(raw)
+                  for name in ("From", "To", "Cc", "Subject", "Date", "Message-ID"):
+                      try:
+                          if parsed[name] is not None:
+                              wrapper[name] = str(parsed[name]).replace("\x00", "").replace("\r", " ").replace("\n", " ")
+                      except Exception:
+                          pass
+                  body = parsed.get_body(preferencelist=("plain",))
+                  readable = body.get_content() if body is not None else ""
+                  if not isinstance(readable, str):
+                      readable = ""
+              except Exception:
+                  readable = ""
+              if wrapper.get("Subject") is None:
+                  wrapper["Subject"] = "Naver message (original attached)"
+              wrapper.set_content("Original Naver message preserved in naver-original.eml.\n\n" + readable.replace("\x00", "\\x00"))
+              wrapper.add_attachment(raw, maintype="application", subtype="octet-stream",
+                                     filename="naver-original.eml")
+              safe = wrapper.as_bytes(policy=policy.SMTP)
+              if b"\x00" in safe:
+                  raise ValueError("Invalid message after MIME encoding")
+              print("Malformed source preserved in a MIME envelope; original attached.", flush=True)
+              return safe
 
           stage = "Account connection"
 
@@ -210,11 +265,9 @@ jobs:
 
                           message = (
                               b"X-Naver-Sync-Key: "
-                              + key + b"\r\n" + raw
+                              + key + b"\r\n" + prepare_for_imap(raw)
                           )
 
-                          print("APPEND diagnostics: bytes=%d; nul=%s; max_line_bytes=%d; header_separator=%s" % (len(message), b"\x00" in message, max(map(len, message.splitlines()), default=0), b"\r\n\r\n" in message), flush=True)
-                          print("Gmail APPENDLIMIT:", next((c for c in gmail.capabilities if c.startswith("APPENDLIMIT")), "not advertised"), flush=True)
                           stage = "Gmail APPEND"
                           check(gmail.append(
                               LABEL,
