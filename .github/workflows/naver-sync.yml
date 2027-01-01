@@ -3,7 +3,7 @@ name: Naver Mail Sync
 
 # GitHub Actions를 시작하는 조건을 지정한다.
 on:
-  # 수동 실행: test는 최대 1통, sync는 운영 모드(최대 60통).
+  # 수동 실행: test는 최대 1통, sync는 운영 모드(적체 상황에 따라 최대 120통).
   workflow_dispatch:
     inputs:
       mode:
@@ -54,6 +54,7 @@ jobs:
           import re
           import time
           from contextlib import ExitStack
+          from collections import Counter
           from email import policy, encoders
           from email.parser import BytesParser
           from email.message import EmailMessage
@@ -62,9 +63,43 @@ jobs:
           LABEL = "NAVER-SYNC"
           # 설정된 실행 모드와 한 번에 처리할 최대 메일 수.
           MODE = os.getenv("SYNC_MODE", "test")
-          LIMIT = 1 if MODE == "test" else 60
+          # 적체량에 맞춰 처리 상한을 자동 선택한다. 시간 예산은 기존과 동일하다.
+          def batch_limit(pending, mode):
+              if mode == "test":
+                  return 1
+              if pending <= 15:
+                  return pending
+              return 120 if pending >= 180 else 60
+
+          # 경계값을 검사해 상한 설정이 잘못 바뀌는 것을 방지한다.
+          assert [batch_limit(n, "sync") for n in (0, 1, 15, 16, 179, 180)] == [0, 1, 15, 60, 60, 120]
+          assert batch_limit(1000, "test") == 1
           # 실제 복사 루프의 시간 예산. monotonic은 시스템 시각 변경의 영향을 받지 않는다.
           DEADLINE = time.monotonic() + 70
+
+          # 공개 저장소에 표시하는 현황판에는 기존 로그와 같은 집계 수치만 남긴다.
+          # 메일 제목·본문·발신자·UID·비밀번호는 기록하지 않는다.
+          def write_summary(total, pending, copied, failed, attempted, limit, categories, status):
+              path = os.getenv("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
+              already = total - pending if total is not None else "확인 불가"
+              left = pending - copied if pending is not None else "확인 불가"
+              lines = ["## 네이버 메일 동기화 현황", "", f"**실행 상태: {status}**", "",
+                       "| 항목 | 결과 |", "|---|---:|", f"| 네이버 조회 대상 | {total if total is not None else '확인 불가'} |",
+                       f"| 기존 동기화 | {already} |", f"| 이번 복사 | {copied} |", f"| 실패·재시도 대기 | {failed} |",
+                       f"| 남은 대상(추정) | {left} |", f"| 시도 횟수 | {attempted} |", f"| 자동 처리 상한 | {limit} |",
+                       "", "### 실패 유형별 집계"]
+              if categories:
+                  lines += [f"- {kind}: {count}" for kind, count in sorted(categories.items())]
+              else:
+                  lines.append("- 없음")
+              lines += ["", "실패한 원본은 네이버에 남으며 다음 실행에서 다시 확인합니다."]
+              try:
+                  with open(path, "a", encoding="utf-8") as out:
+                      out.write("\n".join(lines) + "\n")
+              except OSError:
+                  print("Could not write run summary.", flush=True)
 
           # 서버 오류를 정해진 분류로 바꿔 민감한 원문을 남기지 않고 원인을 파악한다.
           def reason(value):
@@ -191,6 +226,11 @@ jobs:
 
           # 이후 단계 이름은 오류 발생 위치를 빠르게 구분하기 위해 기록한다.
           stage = "Account connection"
+          total = None
+          remaining = None
+          copied = failed = attempted = 0
+          limit = 0
+          failure_categories = Counter()
 
           try:
               # 여러 연결을 함께 관리하고 작업이 끝나면 정리한다.
@@ -260,16 +300,19 @@ jobs:
                   # 네이버 UID와 Gmail에 기록된 키를 대조해서 미복사 대상만 선별한다.
                   targets = [uid for uid in source if (validity + "-" + uid.decode()).encode() not in existing]
                   remaining = len(targets)
+                  total = len(source)
+                  limit = batch_limit(remaining, MODE)
+                  print("Adaptive batch limit:", limit, flush=True)
                   consecutive_failures = 0
                   attempted = 0
-                  reconnected = False
+                  reconnects = 0
                   print("Already synced in Naver window:", len(source) - remaining, flush=True)
                   print("Pending at start:", remaining, flush=True)
                   stage = "Copy messages"
 
                   # 미복사 메일부터 처리한다. 시도 횟수와 시간 예산을 넘지 않는다.
                   for uid in targets:
-                      if copied >= LIMIT or attempted >= (2 if MODE == "test" else LIMIT):
+                      if copied >= limit or attempted >= (2 if MODE == "test" else limit):
                           break
 
                       if time.monotonic() >= DEADLINE:
@@ -331,12 +374,15 @@ jobs:
                           failed += 1
                           consecutive_failures += 1
                           category = report(stage, exc)
-                          # One recovery for an unexpected dropped connection, not for explicit server limits.
+                          failure_categories[category] += 1
+                          # 개별 메일 오류는 원본을 유지하고, 다른 메일을 먼저 시도한다.
+                          # 실패한 원본의 세부 식별자는 공개 로그에 남기지 않는다.
+                          # 제한된 재접속만 허용하며 서버의 명시적인 한도 제한은 건드리지 않는다.
                           # Do not retry the same APPEND: its result may be uncertain.
-                          if stage == "Gmail APPEND" and category == "CONNECTION_LOST" and not reconnected and time.monotonic() + 25 < DEADLINE:
-                              # 한 번만 재접속한다. 서버가 저장했는지 불확실한 메일은 다음 실행에서 재확인한다.
-                              reconnected = True
-                              print("Unexpected Gmail disconnect: one reconnect after backoff.", flush=True)
+                          if stage == "Gmail APPEND" and category == "CONNECTION_LOST" and reconnects < 2 and time.monotonic() + 25 < DEADLINE:
+                              # 최대 두 번 재접속. 결과가 불확실한 메일은 다음 실행에서 재확인한다.
+                              reconnects += 1
+                              print("Unexpected Gmail disconnect: bounded reconnect after backoff.", flush=True)
                               try:
                                   gmail.logout()
                               except Exception:
@@ -361,11 +407,14 @@ jobs:
                   print("Failed:", failed)
                   print("Pending after this run (estimated):", remaining - copied)
 
+                  write_summary(total, remaining, copied, failed, attempted, limit, failure_categories,
+                                "확인 필요" if failed else "정상 완료")
                   # 실패가 있다면 종료 코드 1로 알려 GitHub에서 실패로 표시한다. 대상이 0이면 정상 종료.
                   if failed:
                       raise SystemExit(1)
 
           except Exception as exc:
-              report(stage, exc)
+              failure_categories[report(stage, exc)] += 1
+              write_summary(total, remaining, copied, failed + 1, attempted, limit, failure_categories, "실행 오류")
               raise SystemExit("Failed at: " + stage) from None
           PY
